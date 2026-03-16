@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <meta name="theme-color" content="#0c0c0c">
+    <title>Sudo Approve</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        :root {
+            --bg-base: #0c0c0c;
+            --bg-elevated: #141414;
+            --bg-card: #1a1a1a;
+            --border: #2a2a2a;
+            --accent: #f59e0b;
+            --accent-dim: #d97706;
+            --accent-glow: rgba(245, 158, 11, 0.15);
+            --text-primary: #fafafa;
+            --text-secondary: #737373;
+            --text-muted: #525252;
+            --success: #22c55e;
+            --error: #ef4444;
+        }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif;
+            background: var(--bg-base);
+            color: var(--text-primary);
+            min-height: 100vh;
+            min-height: 100dvh;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            padding: 2rem 1.5rem;
+        }
+        .container { width: 100%; max-width: 420px; }
+        header { text-align: center; margin-bottom: 2rem; }
+        .icon { font-size: 2.5rem; margin-bottom: 0.5rem; }
+        h1 {
+            font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', system-ui, sans-serif;
+            font-size: 1.5rem;
+            font-weight: 700;
+        }
+        .card {
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: 16px;
+            padding: 1.5rem;
+            margin-bottom: 1rem;
+        }
+        .label {
+            font-size: 0.75rem;
+            color: var(--text-muted);
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+            margin-bottom: 0.4rem;
+        }
+        .command {
+            font-family: 'Courier New', monospace;
+            font-size: 1rem;
+            color: var(--accent);
+            word-break: break-all;
+            padding: 0.75rem;
+            background: var(--bg-elevated);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            margin-bottom: 1rem;
+        }
+        .reason {
+            color: var(--text-secondary);
+            font-size: 0.9rem;
+        }
+        .timer {
+            text-align: center;
+            font-size: 0.85rem;
+            color: var(--text-muted);
+            margin-bottom: 1.5rem;
+        }
+        .timer.urgent { color: var(--error); }
+        .actions { display: flex; gap: 0.75rem; }
+        .btn {
+            flex: 1;
+            padding: 1rem;
+            border: none;
+            border-radius: 12px;
+            font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif;
+            font-size: 1rem;
+            font-weight: 500;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+        .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+        .btn-approve {
+            background: var(--success);
+            color: #000;
+        }
+        .btn-approve:hover:not(:disabled) { background: #16a34a; }
+        .btn-deny {
+            background: var(--bg-elevated);
+            color: var(--error);
+            border: 1px solid var(--border);
+        }
+        .btn-deny:hover:not(:disabled) {
+            border-color: var(--error);
+            background: rgba(239, 68, 68, 0.1);
+        }
+        .status-banner {
+            text-align: center;
+            padding: 1rem;
+            border-radius: 12px;
+            font-weight: 500;
+            margin-top: 1rem;
+        }
+        .status-approved { background: rgba(34, 197, 94, 0.15); color: var(--success); }
+        .status-denied { background: rgba(239, 68, 68, 0.15); color: var(--error); }
+        .status-expired { background: rgba(115, 115, 115, 0.15); color: var(--text-secondary); }
+        .status-completed { background: rgba(34, 197, 94, 0.15); color: var(--success); }
+        .status-failed { background: rgba(239, 68, 68, 0.15); color: var(--error); }
+        .output {
+            margin-top: 1rem;
+            padding: 0.75rem;
+            background: var(--bg-elevated);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            font-family: 'Courier New', monospace;
+            font-size: 0.8rem;
+            color: var(--text-secondary);
+            white-space: pre-wrap;
+            word-break: break-all;
+            max-height: 200px;
+            overflow-y: auto;
+        }
+        #error-msg {
+            color: var(--error);
+            text-align: center;
+            font-size: 0.85rem;
+            margin-top: 0.5rem;
+            min-height: 1.2em;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <div class="icon">🔐</div>
+            <h1>Sudo Approval</h1>
+        </header>
+
+        <div class="card">
+            <div class="label">Command</div>
+            <div class="command">{{ approval.command }}</div>
+            {% if approval.reason %}
+            <div class="label">Reason</div>
+            <div class="reason">{{ approval.reason }}</div>
+            {% endif %}
+        </div>
+
+        {% if approval.status == 'pending' %}
+        <div class="timer" id="timer"></div>
+        <div class="actions">
+            <button class="btn btn-approve" id="approveBtn" onclick="doApprove()">Approve</button>
+            <button class="btn btn-deny" id="denyBtn" onclick="doDeny()">Deny</button>
+        </div>
+        <div id="error-msg"></div>
+        {% else %}
+        <div class="status-banner status-{{ approval.status }}">
+            {{ approval.status | upper }}
+        </div>
+        {% if approval.stdout %}
+        <div class="label" style="margin-top:1rem">stdout</div>
+        <div class="output">{{ approval.stdout }}</div>
+        {% endif %}
+        {% if approval.stderr %}
+        <div class="label" style="margin-top:1rem">stderr</div>
+        <div class="output">{{ approval.stderr }}</div>
+        {% endif %}
+        {% endif %}
+    </div>
+
+    {% if approval.status == 'pending' %}
+    <script src="https://unpkg.com/@simplewebauthn/browser@10/dist/bundle/index.umd.min.js"></script>
+    <script>
+        const APPROVAL_ID = "{{ approval.id }}";
+        const DENY_TOKEN = "{{ deny_token }}";
+        const CREATED = new Date("{{ approval.created_at }}");
+        const EXPIRY_MS = 300000;
+
+        function updateTimer() {
+            const remaining = EXPIRY_MS - (Date.now() - CREATED.getTime());
+            if (remaining <= 0) {
+                document.getElementById('timer').textContent = 'Expired';
+                document.getElementById('timer').className = 'timer urgent';
+                document.getElementById('approveBtn').disabled = true;
+                document.getElementById('denyBtn').disabled = true;
+                return;
+            }
+            const min = Math.floor(remaining / 60000);
+            const sec = Math.floor((remaining % 60000) / 1000);
+            document.getElementById('timer').textContent = `Expires in ${min}:${sec.toString().padStart(2, '0')}`;
+            if (remaining < 60000) document.getElementById('timer').className = 'timer urgent';
+            setTimeout(updateTimer, 1000);
+        }
+        updateTimer();
+
+        async function doApprove() {
+            const btn = document.getElementById('approveBtn');
+            const errEl = document.getElementById('error-msg');
+            btn.disabled = true;
+            btn.textContent = 'Authenticating...';
+            errEl.textContent = '';
+
+            try {
+                const optResp = await fetch(`/approve/api/webauthn/auth/options/${APPROVAL_ID}`);
+                if (!optResp.ok) throw new Error((await optResp.json()).error || 'Failed to get options');
+                const options = await optResp.json();
+
+                const assertion = await SimpleWebAuthnBrowser.startAuthentication(options);
+                assertion.approval_id = APPROVAL_ID;
+
+                const verifyResp = await fetch('/approve/api/webauthn/auth/verify', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(assertion),
+                });
+                if (!verifyResp.ok) throw new Error((await verifyResp.json()).error || 'Verification failed');
+                const { token } = await verifyResp.json();
+
+                const decideResp = await fetch(`/approve/api/approvals/${APPROVAL_ID}/decide`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ decision: 'approved', token }),
+                });
+                if (!decideResp.ok) throw new Error((await decideResp.json()).error || 'Decision failed');
+
+                location.reload();
+            } catch (e) {
+                errEl.textContent = e.message || 'Authentication failed';
+                btn.disabled = false;
+                btn.textContent = 'Approve';
+            }
+        }
+
+        async function doDeny() {
+            const btn = document.getElementById('denyBtn');
+            btn.disabled = true;
+            try {
+                await fetch(`/approve/api/approvals/${APPROVAL_ID}/decide`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ decision: 'denied', deny_token: DENY_TOKEN }),
+                });
+                location.reload();
+            } catch (e) {
+                document.getElementById('error-msg').textContent = 'Failed to deny';
+                btn.disabled = false;
+            }
+        }
+    </script>
+    {% endif %}
+</body>
+</html>

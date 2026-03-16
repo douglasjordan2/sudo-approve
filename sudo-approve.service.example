@@ -1,0 +1,15 @@
+[Unit]
+Description=Sudo Approval Daemon
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/path/to/sudo-approve
+ExecStart=/path/to/sudo-approve/venv/bin/python app.py
+Restart=always
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,531 @@
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import sqlite3
+import subprocess
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+
+import requests
+from dotenv import load_dotenv
+from flask import Flask, jsonify, render_template, request as flask_request
+from webauthn import (
+    generate_authentication_options,
+    generate_registration_options,
+    options_to_json,
+    verify_authentication_response,
+    verify_registration_response,
+)
+from webauthn.helpers.structs import (
+    AuthenticatorSelectionCriteria,
+    PublicKeyCredentialDescriptor,
+    ResidentKeyRequirement,
+    UserVerificationRequirement,
+)
+
+load_dotenv()
+
+app = Flask(__name__)
+
+DB_PATH = os.environ.get("SUDO_APPROVE_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "sudo-approve.db"))
+NOTIFY_URL = os.environ.get("NOTIFY_URL", "http://127.0.0.1:3002/api/notify")
+RP_ID = os.environ.get("WEBAUTHN_RP_ID", "localhost")
+RP_NAME = "Sudo Approve"
+ORIGIN = os.environ.get("WEBAUTHN_ORIGIN", "https://localhost").split(",")
+HMAC_SECRET = os.environ.get("SUDO_APPROVE_SECRET", secrets.token_hex(32))
+API_KEY = os.environ.get("SUDO_API_KEY", "")
+EXPIRY_SECONDS = 300
+
+
+def require_api_key():
+    if not API_KEY:
+        return None
+    auth = flask_request.headers.get("Authorization", "")
+    if auth == f"Bearer {API_KEY}":
+        return None
+    return jsonify({"error": "Unauthorized"}), 401
+CMD_TIMEOUT = 120
+MAX_OUTPUT = 10240
+
+
+def get_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    return conn
+
+
+def init_db():
+    conn = get_db()
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS approvals (
+            id TEXT PRIMARY KEY,
+            session_id TEXT,
+            command TEXT NOT NULL,
+            reason TEXT,
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at TEXT NOT NULL,
+            decided_at TEXT,
+            completed_at TEXT,
+            exit_code INTEGER,
+            stdout TEXT,
+            stderr TEXT
+        );
+        CREATE TABLE IF NOT EXISTS webauthn_credentials (
+            id TEXT PRIMARY KEY,
+            public_key BLOB NOT NULL,
+            sign_count INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS webauthn_challenges (
+            challenge TEXT PRIMARY KEY,
+            approval_id TEXT,
+            type TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+    """)
+    conn.commit()
+    conn.close()
+
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def make_auth_token(approval_id):
+    ts = str(int(time.time()))
+    sig = hmac.new(
+        HMAC_SECRET.encode(), f"{approval_id}:{ts}".encode(), hashlib.sha256
+    ).hexdigest()
+    return f"{ts}:{sig}"
+
+
+def verify_auth_token(approval_id, token):
+    try:
+        ts, sig = token.split(":", 1)
+        if abs(time.time() - int(ts)) > 60:
+            return False
+        expected = hmac.new(
+            HMAC_SECRET.encode(), f"{approval_id}:{ts}".encode(), hashlib.sha256
+        ).hexdigest()
+        return hmac.compare_digest(sig, expected)
+    except Exception:
+        return False
+
+
+def make_deny_token(approval_id):
+    ts = str(int(time.time()))
+    sig = hmac.new(
+        HMAC_SECRET.encode(), f"deny:{approval_id}:{ts}".encode(), hashlib.sha256
+    ).hexdigest()
+    return f"{ts}:{sig}"
+
+
+def verify_deny_token(approval_id, token):
+    try:
+        ts, sig = token.split(":", 1)
+        if abs(time.time() - int(ts)) > EXPIRY_SECONDS:
+            return False
+        expected = hmac.new(
+            HMAC_SECRET.encode(), f"deny:{approval_id}:{ts}".encode(), hashlib.sha256
+        ).hexdigest()
+        return hmac.compare_digest(sig, expected)
+    except Exception:
+        return False
+
+
+def send_push(approval_id, command, reason):
+    try:
+        requests.post(NOTIFY_URL, json={
+            "title": "Sudo Approval Required",
+            "body": f"{command}\n{reason or ''}".strip(),
+            "url": f"/approve/approve/{approval_id}",
+            "tag": f"sudo-{approval_id}",
+            "source": "sudo-approve",
+            "requireInteraction": True,
+            "actions": [
+                {"action": "approve", "title": "Review"}
+            ],
+        }, timeout=5)
+    except Exception:
+        pass
+
+
+def execute_command(approval_id, command):
+    conn = get_db()
+    try:
+        result = subprocess.run(
+            command, shell=True, capture_output=True, timeout=CMD_TIMEOUT, text=True
+        )
+        stdout = result.stdout[:MAX_OUTPUT] if result.stdout else ""
+        stderr = result.stderr[:MAX_OUTPUT] if result.stderr else ""
+        conn.execute(
+            "UPDATE approvals SET status='completed', completed_at=?, exit_code=?, stdout=?, stderr=? WHERE id=?",
+            (now_iso(), result.returncode, stdout, stderr, approval_id),
+        )
+    except subprocess.TimeoutExpired:
+        conn.execute(
+            "UPDATE approvals SET status='failed', completed_at=?, exit_code=?, stderr=? WHERE id=?",
+            (now_iso(), -1, "Command timed out after 120s", approval_id),
+        )
+    except Exception as e:
+        conn.execute(
+            "UPDATE approvals SET status='failed', completed_at=?, exit_code=?, stderr=? WHERE id=?",
+            (now_iso(), -1, str(e), approval_id),
+        )
+    conn.commit()
+    conn.close()
+
+
+def expiry_loop():
+    while True:
+        time.sleep(30)
+        try:
+            conn = get_db()
+            cutoff = datetime.now(timezone.utc).timestamp() - EXPIRY_SECONDS
+            rows = conn.execute(
+                "SELECT id, created_at FROM approvals WHERE status='pending'"
+            ).fetchall()
+            for row in rows:
+                created = datetime.fromisoformat(row["created_at"]).timestamp()
+                if created < cutoff:
+                    conn.execute(
+                        "UPDATE approvals SET status='expired', decided_at=? WHERE id=?",
+                        (now_iso(), row["id"]),
+                    )
+            conn.commit()
+            conn.execute(
+                "DELETE FROM webauthn_challenges WHERE created_at < datetime('now', '-5 minutes')"
+            )
+            conn.commit()
+            conn.close()
+        except Exception:
+            pass
+
+
+@app.route("/api/approvals/sudo", methods=["POST"])
+def create_approval():
+    err = require_api_key()
+    if err:
+        return err
+    data = flask_request.json
+    if not data or "command" not in data:
+        return jsonify({"error": "Missing command"}), 400
+
+    approval_id = str(uuid.uuid4())
+    conn = get_db()
+    conn.execute(
+        "INSERT INTO approvals (id, session_id, command, reason, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?)",
+        (approval_id, data.get("session_id"), data["command"], data.get("reason"), now_iso()),
+    )
+    conn.commit()
+    conn.close()
+
+    threading.Thread(
+        target=send_push,
+        args=(approval_id, data["command"], data.get("reason")),
+        daemon=True,
+    ).start()
+
+    return jsonify({"id": approval_id, "status": "pending"})
+
+
+@app.route("/api/approvals/<approval_id>", methods=["GET"])
+def get_approval(approval_id):
+    err = require_api_key()
+    if err:
+        return err
+    wait = flask_request.args.get("wait", type=int, default=0)
+    wait = min(wait, EXPIRY_SECONDS)
+    deadline = time.time() + wait
+    while True:
+        conn = get_db()
+        row = conn.execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
+        conn.close()
+        if not row:
+            return jsonify({"error": "Not found"}), 404
+        if row["status"] not in ("pending", "approved") or time.time() >= deadline:
+            return jsonify(dict(row))
+        time.sleep(1)
+
+
+@app.route("/api/health", methods=["GET"])
+def health():
+    return jsonify({"status": "ok", "service": "sudo-approve"})
+
+
+@app.route("/api/webauthn/register/options", methods=["GET"])
+def register_options():
+    conn = get_db()
+    existing = conn.execute("SELECT id FROM webauthn_credentials").fetchall()
+    conn.close()
+
+    exclude = [
+        PublicKeyCredentialDescriptor(id=bytes.fromhex(row["id"]))
+        for row in existing
+    ]
+
+    options = generate_registration_options(
+        rp_id=RP_ID,
+        rp_name=RP_NAME,
+        user_name="admin",
+        user_id=b"sudo-approve-admin",
+        user_display_name="Admin",
+        authenticator_selection=AuthenticatorSelectionCriteria(
+            resident_key=ResidentKeyRequirement.REQUIRED,
+            user_verification=UserVerificationRequirement.REQUIRED,
+        ),
+        exclude_credentials=exclude if exclude else None,
+    )
+
+    conn = get_db()
+    conn.execute(
+        "INSERT INTO webauthn_challenges (challenge, type, created_at) VALUES (?, 'registration', ?)",
+        (options.challenge.hex(), now_iso()),
+    )
+    conn.commit()
+    conn.close()
+
+    return options_to_json(options), 200, {"Content-Type": "application/json"}
+
+
+@app.route("/api/webauthn/register/verify", methods=["POST"])
+def register_verify():
+    body = flask_request.get_data(as_text=True)
+
+    conn = get_db()
+    challenge_row = conn.execute(
+        "SELECT challenge FROM webauthn_challenges WHERE type='registration' ORDER BY created_at DESC LIMIT 1"
+    ).fetchone()
+
+    if not challenge_row:
+        conn.close()
+        return jsonify({"error": "No pending challenge"}), 400
+
+    challenge_hex = challenge_row["challenge"]
+    conn.execute("DELETE FROM webauthn_challenges WHERE challenge=?", (challenge_hex,))
+    conn.commit()
+
+    try:
+        verification = verify_registration_response(
+            credential=body,
+            expected_challenge=bytes.fromhex(challenge_hex),
+            expected_rp_id=RP_ID,
+            expected_origin=ORIGIN,
+            require_user_verification=True,
+        )
+    except Exception as e:
+        conn.close()
+        return jsonify({"error": str(e)}), 400
+
+    conn.execute(
+        "INSERT INTO webauthn_credentials (id, public_key, sign_count, created_at) VALUES (?, ?, ?, ?)",
+        (
+            verification.credential_id.hex(),
+            verification.credential_public_key,
+            verification.sign_count,
+            now_iso(),
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    return jsonify({"verified": True})
+
+
+@app.route("/api/webauthn/auth/options/<approval_id>", methods=["GET"])
+def auth_options(approval_id):
+    conn = get_db()
+    approval = conn.execute("SELECT status FROM approvals WHERE id=?", (approval_id,)).fetchone()
+    if not approval:
+        conn.close()
+        return jsonify({"error": "Approval not found"}), 404
+    if approval["status"] != "pending":
+        conn.close()
+        return jsonify({"error": f"Approval already {approval['status']}"}), 400
+
+    creds = conn.execute("SELECT id FROM webauthn_credentials").fetchall()
+    if not creds:
+        conn.close()
+        return jsonify({"error": "No passkey registered"}), 400
+
+    allow = [
+        PublicKeyCredentialDescriptor(id=bytes.fromhex(row["id"]))
+        for row in creds
+    ]
+
+    options = generate_authentication_options(
+        rp_id=RP_ID,
+        allow_credentials=allow,
+        user_verification=UserVerificationRequirement.REQUIRED,
+    )
+
+    conn.execute(
+        "INSERT INTO webauthn_challenges (challenge, approval_id, type, created_at) VALUES (?, ?, 'authentication', ?)",
+        (options.challenge.hex(), approval_id, now_iso()),
+    )
+    conn.commit()
+    conn.close()
+
+    return options_to_json(options), 200, {"Content-Type": "application/json"}
+
+
+@app.route("/api/webauthn/auth/verify", methods=["POST"])
+def auth_verify():
+    body = flask_request.get_data(as_text=True)
+    data = json.loads(body)
+    approval_id = data.get("approval_id")
+    if not approval_id:
+        return jsonify({"error": "Missing approval_id"}), 400
+
+    conn = get_db()
+    challenge_row = conn.execute(
+        "SELECT challenge FROM webauthn_challenges WHERE approval_id=? AND type='authentication' ORDER BY created_at DESC LIMIT 1",
+        (approval_id,),
+    ).fetchone()
+
+    if not challenge_row:
+        conn.close()
+        return jsonify({"error": "No pending challenge"}), 400
+
+    challenge_hex = challenge_row["challenge"]
+    conn.execute("DELETE FROM webauthn_challenges WHERE challenge=?", (challenge_hex,))
+    conn.commit()
+
+    cred_id_hex = data.get("id", "")
+    cred_row = None
+    creds = conn.execute("SELECT * FROM webauthn_credentials").fetchall()
+    for c in creds:
+        if c["id"] == cred_id_hex:
+            cred_row = c
+            break
+
+    if not cred_row:
+        for c in creds:
+            try:
+                verification = verify_authentication_response(
+                    credential=body,
+                    expected_challenge=bytes.fromhex(challenge_hex),
+                    expected_rp_id=RP_ID,
+                    expected_origin=ORIGIN,
+                    credential_public_key=c["public_key"],
+                    credential_current_sign_count=c["sign_count"],
+                    require_user_verification=True,
+                )
+                cred_row = c
+                break
+            except Exception:
+                continue
+
+    if not cred_row:
+        conn.close()
+        return jsonify({"error": "Unknown credential"}), 400
+
+    try:
+        verification = verify_authentication_response(
+            credential=body,
+            expected_challenge=bytes.fromhex(challenge_hex),
+            expected_rp_id=RP_ID,
+            expected_origin=ORIGIN,
+            credential_public_key=cred_row["public_key"],
+            credential_current_sign_count=cred_row["sign_count"],
+            require_user_verification=True,
+        )
+    except Exception as e:
+        conn.close()
+        return jsonify({"error": str(e)}), 400
+
+    conn.execute(
+        "UPDATE webauthn_credentials SET sign_count=? WHERE id=?",
+        (verification.new_sign_count, cred_row["id"]),
+    )
+    conn.commit()
+    conn.close()
+
+    token = make_auth_token(approval_id)
+    return jsonify({"verified": True, "token": token})
+
+
+@app.route("/api/approvals/<approval_id>/decide", methods=["POST"])
+def decide_approval(approval_id):
+    data = flask_request.json
+    if not data or "decision" not in data:
+        return jsonify({"error": "Missing decision"}), 400
+
+    decision = data["decision"]
+    if decision not in ("approved", "denied"):
+        return jsonify({"error": "Invalid decision"}), 400
+
+    if decision == "approved":
+        token = data.get("token")
+        if not token or not verify_auth_token(approval_id, token):
+            return jsonify({"error": "Invalid or expired auth token"}), 403
+    elif decision == "denied":
+        deny_token = data.get("deny_token")
+        if deny_token and verify_deny_token(approval_id, deny_token):
+            pass
+        else:
+            err = require_api_key()
+            if err:
+                return err
+
+    conn = get_db()
+    row = conn.execute("SELECT status FROM approvals WHERE id=?", (approval_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify({"error": "Not found"}), 404
+    if row["status"] != "pending":
+        conn.close()
+        return jsonify({"error": f"Already {row['status']}"}), 400
+
+    conn.execute(
+        "UPDATE approvals SET status=?, decided_at=? WHERE id=?",
+        (decision, now_iso(), approval_id),
+    )
+    conn.commit()
+    conn.close()
+
+    if decision == "approved":
+        approval = get_db().execute("SELECT command FROM approvals WHERE id=?", (approval_id,)).fetchone()
+        threading.Thread(
+            target=execute_command, args=(approval_id, approval["command"]), daemon=True
+        ).start()
+
+    return jsonify({"status": decision})
+
+
+@app.route("/")
+def dashboard():
+    conn = get_db()
+    approvals = conn.execute(
+        "SELECT * FROM approvals ORDER BY created_at DESC LIMIT 20"
+    ).fetchall()
+    conn.close()
+    items = [dict(r) for r in approvals]
+    return render_template("dashboard.html", approvals=items)
+
+
+@app.route("/register")
+def register_page():
+    return render_template("register.html")
+
+
+@app.route("/approve/<approval_id>")
+def approve_page(approval_id):
+    conn = get_db()
+    row = conn.execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
+    conn.close()
+    if not row:
+        return "Not found", 404
+    deny_token = make_deny_token(approval_id) if row["status"] == "pending" else ""
+    return render_template("approve.html", approval=dict(row), deny_token=deny_token)
+
+
+if __name__ == "__main__":
+    init_db()
+    threading.Thread(target=expiry_loop, daemon=True).start()
+    app.run(host="127.0.0.1", port=8080, debug=False)

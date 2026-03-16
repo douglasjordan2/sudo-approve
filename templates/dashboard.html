@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <meta name="theme-color" content="#0c0c0c">
+    <title>Sudo Approve</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        :root {
+            --bg-base: #0c0c0c;
+            --bg-elevated: #141414;
+            --bg-card: #1a1a1a;
+            --border: #2a2a2a;
+            --accent: #f59e0b;
+            --text-primary: #fafafa;
+            --text-secondary: #737373;
+            --text-muted: #525252;
+            --success: #22c55e;
+            --error: #ef4444;
+        }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif;
+            background: var(--bg-base);
+            color: var(--text-primary);
+            min-height: 100vh;
+            padding: 2rem 1.5rem;
+        }
+        .container { width: 100%; max-width: 500px; margin: 0 auto; }
+        header { text-align: center; margin-bottom: 2rem; }
+        .icon { font-size: 2rem; margin-bottom: 0.5rem; }
+        h1 {
+            font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', system-ui, sans-serif;
+            font-size: 1.5rem;
+            font-weight: 700;
+        }
+        .nav {
+            text-align: center;
+            margin-bottom: 1.5rem;
+        }
+        .nav a {
+            color: var(--accent);
+            text-decoration: none;
+            font-size: 0.85rem;
+        }
+        .item {
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 1rem 1.25rem;
+            margin-bottom: 0.5rem;
+            text-decoration: none;
+            color: inherit;
+            display: block;
+        }
+        .item-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 0.4rem;
+        }
+        .item-cmd {
+            font-family: 'Courier New', monospace;
+            font-size: 0.85rem;
+            color: var(--accent);
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            max-width: 70%;
+        }
+        .badge {
+            font-size: 0.7rem;
+            font-weight: 500;
+            padding: 0.15rem 0.5rem;
+            border-radius: 6px;
+            text-transform: uppercase;
+        }
+        .badge-pending { background: rgba(245,158,11,0.15); color: var(--accent); }
+        .badge-approved { background: rgba(34,197,94,0.15); color: var(--success); }
+        .badge-completed { background: rgba(34,197,94,0.15); color: var(--success); }
+        .badge-denied { background: rgba(239,68,68,0.15); color: var(--error); }
+        .badge-expired { background: rgba(115,115,115,0.15); color: var(--text-muted); }
+        .badge-failed { background: rgba(239,68,68,0.15); color: var(--error); }
+        .item-time {
+            font-size: 0.75rem;
+            color: var(--text-muted);
+        }
+        .empty {
+            text-align: center;
+            color: var(--text-muted);
+            padding: 3rem;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <div class="icon">🔐</div>
+            <h1>Sudo Approve</h1>
+        </header>
+        <div class="nav"><a href="/approve/register">Register Passkey</a></div>
+
+        {% if approvals %}
+        {% for a in approvals %}
+        <a class="item" href="/approve/approve/{{ a.id }}">
+            <div class="item-header">
+                <span class="item-cmd">{{ a.command }}</span>
+                <span class="badge badge-{{ a.status }}">{{ a.status }}</span>
+            </div>
+            <div class="item-time">{{ a.created_at[:19] }}</div>
+        </a>
+        {% endfor %}
+        {% else %}
+        <div class="empty">No approvals yet</div>
+        {% endif %}
+    </div>
+</body>
+</html>

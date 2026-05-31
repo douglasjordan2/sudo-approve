@@ -130,7 +130,9 @@ def handle_request(command: str, reason: str, session_id: str, wait: int) -> dic
     deadline = time.time() + min(wait, 300)
     while True:
         remaining = max(0, int(deadline - time.time()))
-        row = hub_get(f"/api/approvals/{approval_id}?wait={min(remaining, 30)}")
+        poll_wait = min(remaining, 25)
+        # HTTP read timeout MUST exceed the long-poll wait, else urllib times out mid-poll
+        row = hub_get(f"/api/approvals/{approval_id}?wait={poll_wait}", timeout=poll_wait + 15)
         status = row.get("status")
         if status == "approved" and row.get("directive"):
             directive = row["directive"] if isinstance(row["directive"], dict) else json.loads(row["directive"])

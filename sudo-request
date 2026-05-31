@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# sudo-request — client for the multi-machine sudo-approve system.
+# Hands a command to the LOCAL sudo-executor (127.0.0.1), which relays it to the
+# hub for passkey approval and runs it locally only after verifying the hub's
+# Ed25519-signed directive. Output is the executor's JSON result.
+#
+#   sudo-request "<command>" "<reason>" [wait_seconds]
+set -euo pipefail
+
+COMMAND="${1:?usage: sudo-request \"<command>\" \"<reason>\" [wait_seconds]}"
+REASON="${2:-Sudo request}"
+WAIT="${3:-300}"
+
+EXECUTOR="${SUDO_EXECUTOR_URL:-http://127.0.0.1:8090}"
+TOKEN_FILE="${SUDO_LOCAL_TOKEN_FILE:-$HOME/.config/sudo-executor/local-token}"
+
+if [[ ! -r "$TOKEN_FILE" ]]; then
+  echo "sudo-request: cannot read local token at $TOKEN_FILE (is sudo-executor set up?)" >&2
+  exit 1
+fi
+TOKEN="$(cat "$TOKEN_FILE")"
+
+BODY=$(python3 -c 'import json,sys; print(json.dumps({"command": sys.argv[1], "reason": sys.argv[2], "session_id": "current", "wait": int(sys.argv[3])}))' "$COMMAND" "$REASON" "$WAIT")
+
+echo "Submitting to sudo-executor; waiting for passkey approval..." >&2
+curl -s --max-time "$((WAIT + 30))" -X POST "$EXECUTOR/run" \
+  -H "Content-Type: application/json" \
+  -H "X-Local-Token: $TOKEN" \
+  -d "$BODY"
+echo

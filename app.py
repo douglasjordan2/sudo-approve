@@ -592,4 +592,4 @@ def approve_page(approval_id):
 if __name__ == "__main__":
     init_db()
     threading.Thread(target=expiry_loop, daemon=True).start()
-    app.run(host="127.0.0.1", port=8080, debug=False)
+    app.run(host="127.0.0.1", port=8080, debug=False, threaded=True)

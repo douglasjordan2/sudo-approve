@@ -34,6 +34,7 @@ app = Flask(__name__)
 
 DB_PATH = os.environ.get("SUDO_APPROVE_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "sudo-approve.db"))
 NOTIFY_URL = os.environ.get("NOTIFY_URL", "http://127.0.0.1:3002/api/notify")
+BASE_URL = os.environ.get("BASE_URL", "").rstrip("/")
 RP_ID = os.environ.get("WEBAUTHN_RP_ID", "localhost")
 RP_NAME = "Sudo Approve"
 ORIGIN = os.environ.get("WEBAUTHN_ORIGIN", "https://localhost").split(",")
@@ -179,12 +180,13 @@ def verify_deny_token(approval_id, token):
         return False
 
 
-def send_push(approval_id, command, reason):
+def send_push(approval_id, command, reason, target_host=None):
+    host = f"[{target_host}] " if target_host else ""
     try:
         requests.post(NOTIFY_URL, json={
-            "title": "Sudo Approval Required",
+            "title": f"{host}Sudo Approval Required",
             "body": f"{command}\n{reason or ''}".strip(),
-            "url": f"/approve/approve/{approval_id}",
+            "url": f"{BASE_URL}/approve/{approval_id}",
             "tag": f"sudo-{approval_id}",
             "source": "sudo-approve",
             "requireInteraction": True,
@@ -248,7 +250,7 @@ def create_approval():
 
     threading.Thread(
         target=send_push,
-        args=(approval_id, data["command"], data.get("reason")),
+        args=(approval_id, data["command"], data.get("reason"), data.get("target_host")),
         daemon=True,
     ).start()
 

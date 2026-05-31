@@ -102,7 +102,7 @@
 
         {% if approvals %}
         {% for a in approvals %}
-        <a class="item" href="/approve/approve/{{ a.id }}">
+        <a class="item" href="/approve/{{ a.id }}">
             <div class="item-header">
                 <span class="item-cmd">{{ a.command }}</span>
                 <span class="badge badge-{{ a.status }}">{{ a.status }}</span>

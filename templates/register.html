@@ -89,13 +89,13 @@
             status.className = '';
 
             try {
-                const optResp = await fetch('/approve/api/webauthn/register/options');
+                const optResp = await fetch('/api/webauthn/register/options');
                 if (!optResp.ok) throw new Error((await optResp.json()).error || 'Failed to get options');
                 const options = await optResp.json();
 
                 const credential = await SimpleWebAuthnBrowser.startRegistration(options);
 
-                const verifyResp = await fetch('/approve/api/webauthn/register/verify', {
+                const verifyResp = await fetch('/api/webauthn/register/verify', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(credential),

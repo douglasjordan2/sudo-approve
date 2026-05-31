@@ -210,14 +210,14 @@
             errEl.textContent = '';
 
             try {
-                const optResp = await fetch(`/approve/api/webauthn/auth/options/${APPROVAL_ID}`);
+                const optResp = await fetch(`/api/webauthn/auth/options/${APPROVAL_ID}`);
                 if (!optResp.ok) throw new Error((await optResp.json()).error || 'Failed to get options');
                 const options = await optResp.json();
 
                 const assertion = await SimpleWebAuthnBrowser.startAuthentication(options);
                 assertion.approval_id = APPROVAL_ID;
 
-                const verifyResp = await fetch('/approve/api/webauthn/auth/verify', {
+                const verifyResp = await fetch('/api/webauthn/auth/verify', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(assertion),
@@ -225,7 +225,7 @@
                 if (!verifyResp.ok) throw new Error((await verifyResp.json()).error || 'Verification failed');
                 const { token } = await verifyResp.json();
 
-                const decideResp = await fetch(`/approve/api/approvals/${APPROVAL_ID}/decide`, {
+                const decideResp = await fetch(`/api/approvals/${APPROVAL_ID}/decide`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ decision: 'approved', token }),
@@ -244,7 +244,7 @@
             const btn = document.getElementById('denyBtn');
             btn.disabled = true;
             try {
-                await fetch(`/approve/api/approvals/${APPROVAL_ID}/decide`, {
+                await fetch(`/api/approvals/${APPROVAL_ID}/decide`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ decision: 'denied', deny_token: DENY_TOKEN }),

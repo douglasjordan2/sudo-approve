@@ -26,6 +26,7 @@ from webauthn.helpers.structs import (
     ResidentKeyRequirement,
     UserVerificationRequirement,
 )
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 load_dotenv()
 
@@ -39,6 +40,38 @@ ORIGIN = os.environ.get("WEBAUTHN_ORIGIN", "https://localhost").split(",")
 HMAC_SECRET = os.environ.get("SUDO_APPROVE_SECRET", secrets.token_hex(32))
 API_KEY = os.environ.get("SUDO_API_KEY", "")
 EXPIRY_SECONDS = 300
+
+# Ed25519 hub signing key. Executors hold the matching public key and run a
+# command only if its directive was signed here after a passkey approval.
+HUB_SIGNING_KEY_PATH = os.environ.get(
+    "HUB_SIGNING_KEY_PATH",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "keys", "hub-ed25519"),
+)
+
+
+def load_signing_key():
+    with open(HUB_SIGNING_KEY_PATH, "rb") as f:
+        return Ed25519PrivateKey.from_private_bytes(bytes.fromhex(f.read().decode().strip()))
+
+
+HUB_SIGNING_KEY = load_signing_key()
+
+
+def canonical(directive):
+    return json.dumps(directive, sort_keys=True, separators=(",", ":")).encode()
+
+
+def sign_directive(approval_id, host, command):
+    directive = {
+        "approval_id": approval_id,
+        "host": host,
+        "command": command,
+        "nonce": uuid.uuid4().hex,
+        "issued_at": time.time(),
+        "expiry": time.time() + EXPIRY_SECONDS,
+    }
+    signature = HUB_SIGNING_KEY.sign(canonical(directive)).hex()
+    return directive, signature
 
 
 def require_api_key():
@@ -67,13 +100,16 @@ def init_db():
             session_id TEXT,
             command TEXT NOT NULL,
             reason TEXT,
+            target_host TEXT,
             status TEXT NOT NULL DEFAULT 'pending',
             created_at TEXT NOT NULL,
             decided_at TEXT,
             completed_at TEXT,
             exit_code INTEGER,
             stdout TEXT,
-            stderr TEXT
+            stderr TEXT,
+            directive TEXT,
+            signature TEXT
         );
         CREATE TABLE IF NOT EXISTS webauthn_credentials (
             id TEXT PRIMARY KEY,
@@ -88,6 +124,11 @@ def init_db():
             created_at TEXT NOT NULL
         );
     """)
+    # migrate older DBs that predate the multi-machine columns
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(approvals)").fetchall()}
+    for col in ("target_host", "directive", "signature"):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE approvals ADD COLUMN {col} TEXT")
     conn.commit()
     conn.close()
 
@@ -155,30 +196,9 @@ def send_push(approval_id, command, reason):
         pass
 
 
-def execute_command(approval_id, command):
-    conn = get_db()
-    try:
-        result = subprocess.run(
-            command, shell=True, capture_output=True, timeout=CMD_TIMEOUT, text=True
-        )
-        stdout = result.stdout[:MAX_OUTPUT] if result.stdout else ""
-        stderr = result.stderr[:MAX_OUTPUT] if result.stderr else ""
-        conn.execute(
-            "UPDATE approvals SET status='completed', completed_at=?, exit_code=?, stdout=?, stderr=? WHERE id=?",
-            (now_iso(), result.returncode, stdout, stderr, approval_id),
-        )
-    except subprocess.TimeoutExpired:
-        conn.execute(
-            "UPDATE approvals SET status='failed', completed_at=?, exit_code=?, stderr=? WHERE id=?",
-            (now_iso(), -1, "Command timed out after 120s", approval_id),
-        )
-    except Exception as e:
-        conn.execute(
-            "UPDATE approvals SET status='failed', completed_at=?, exit_code=?, stderr=? WHERE id=?",
-            (now_iso(), -1, str(e), approval_id),
-        )
-    conn.commit()
-    conn.close()
+# NOTE: the hub deliberately has no command-execution path. Approved commands
+# are executed only by the per-machine sudo-executor (root, localhost-only),
+# which verifies the Ed25519-signed directive first. See DESIGN.md.
 
 
 def expiry_loop():
@@ -219,8 +239,9 @@ def create_approval():
     approval_id = str(uuid.uuid4())
     conn = get_db()
     conn.execute(
-        "INSERT INTO approvals (id, session_id, command, reason, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?)",
-        (approval_id, data.get("session_id"), data["command"], data.get("reason"), now_iso()),
+        "INSERT INTO approvals (id, session_id, command, reason, target_host, status, created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?)",
+        (approval_id, data.get("session_id"), data["command"], data.get("reason"),
+         data.get("target_host"), now_iso()),
     )
     conn.commit()
     conn.close()
@@ -248,8 +269,14 @@ def get_approval(approval_id):
         conn.close()
         if not row:
             return jsonify({"error": "Not found"}), 404
-        if row["status"] not in ("pending", "approved") or time.time() >= deadline:
-            return jsonify(dict(row))
+        if row["status"] != "pending" or time.time() >= deadline:
+            out = dict(row)
+            if out.get("directive"):
+                try:
+                    out["directive"] = json.loads(out["directive"])
+                except (TypeError, ValueError):
+                    pass
+            return jsonify(out)
         time.sleep(1)
 
 
@@ -482,20 +509,55 @@ def decide_approval(approval_id):
         conn.close()
         return jsonify({"error": f"Already {row['status']}"}), 400
 
-    conn.execute(
-        "UPDATE approvals SET status=?, decided_at=? WHERE id=?",
-        (decision, now_iso(), approval_id),
-    )
+    if decision == "approved":
+        approval = conn.execute(
+            "SELECT command, target_host FROM approvals WHERE id=?", (approval_id,)
+        ).fetchone()
+        directive, signature = sign_directive(
+            approval_id, approval["target_host"], approval["command"]
+        )
+        conn.execute(
+            "UPDATE approvals SET status='approved', decided_at=?, directive=?, signature=? WHERE id=?",
+            (now_iso(), json.dumps(directive), signature, approval_id),
+        )
+    else:
+        conn.execute(
+            "UPDATE approvals SET status=?, decided_at=? WHERE id=?",
+            (decision, now_iso(), approval_id),
+        )
     conn.commit()
     conn.close()
 
-    if decision == "approved":
-        approval = get_db().execute("SELECT command FROM approvals WHERE id=?", (approval_id,)).fetchone()
-        threading.Thread(
-            target=execute_command, args=(approval_id, approval["command"]), daemon=True
-        ).start()
-
     return jsonify({"status": decision})
+
+
+@app.route("/api/executor/result", methods=["POST"])
+def executor_result():
+    err = require_api_key()
+    if err:
+        return err
+    data = flask_request.json or {}
+    approval_id = data.get("approval_id")
+    if not approval_id:
+        return jsonify({"error": "Missing approval_id"}), 400
+    conn = get_db()
+    row = conn.execute("SELECT status FROM approvals WHERE id=?", (approval_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify({"error": "Not found"}), 404
+    if row["status"] != "approved":
+        conn.close()
+        return jsonify({"error": f"Not awaiting result (status={row['status']})"}), 409
+    final = "completed" if data.get("exit_code", -1) == 0 else "failed"
+    conn.execute(
+        "UPDATE approvals SET status=?, completed_at=?, exit_code=?, stdout=?, stderr=? WHERE id=?",
+        (final, now_iso(), data.get("exit_code"),
+         (data.get("stdout") or "")[:MAX_OUTPUT], (data.get("stderr") or "")[:MAX_OUTPUT],
+         approval_id),
+    )
+    conn.commit()
+    conn.close()
+    return jsonify({"status": final})
 
 
 @app.route("/")

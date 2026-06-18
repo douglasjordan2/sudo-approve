@@ -38,8 +38,24 @@ BASE_URL = os.environ.get("BASE_URL", "").rstrip("/")
 RP_ID = os.environ.get("WEBAUTHN_RP_ID", "localhost")
 RP_NAME = "Sudo Approve"
 ORIGIN = os.environ.get("WEBAUTHN_ORIGIN", "https://localhost").split(",")
-HMAC_SECRET = os.environ.get("SUDO_APPROVE_SECRET", secrets.token_hex(32))
+# Auth secrets are mandatory. An empty SUDO_API_KEY would make require_api_key()
+# a no-op (every "protected" endpoint open to any tailnet peer), and a random
+# per-process HMAC secret silently invalidates in-flight tokens on restart.
+# Fail closed unless explicitly running in local-dev insecure mode.
+INSECURE = os.environ.get("SUDO_APPROVE_INSECURE") == "1"
 API_KEY = os.environ.get("SUDO_API_KEY", "")
+HMAC_SECRET = os.environ.get("SUDO_APPROVE_SECRET", "")
+if not INSECURE:
+    _missing = [n for n, v in (("SUDO_API_KEY", API_KEY),
+                               ("SUDO_APPROVE_SECRET", HMAC_SECRET)) if not v]
+    if _missing:
+        raise SystemExit(
+            "sudo-approve: refusing to start without " + ", ".join(_missing) +
+            '. Generate with: python3 -c "import secrets; print(secrets.token_hex(32))". '
+            "Set SUDO_APPROVE_INSECURE=1 only for local development."
+        )
+elif not HMAC_SECRET:
+    HMAC_SECRET = secrets.token_hex(32)
 EXPIRY_SECONDS = 300
 
 # Ed25519 hub signing key. Executors hold the matching public key and run a
@@ -138,21 +154,27 @@ def now_iso():
     return datetime.now(timezone.utc).isoformat()
 
 
-def make_auth_token(approval_id):
+def cmd_hash(command):
+    return hashlib.sha256((command or "").encode()).hexdigest()
+
+
+def make_auth_token(approval_id, command_hash):
+    # Bound to the command hash so the token only authorizes signing the exact
+    # command the passkey approved — not whatever later sits in the DB row.
     ts = str(int(time.time()))
     sig = hmac.new(
-        HMAC_SECRET.encode(), f"{approval_id}:{ts}".encode(), hashlib.sha256
+        HMAC_SECRET.encode(), f"{approval_id}:{command_hash}:{ts}".encode(), hashlib.sha256
     ).hexdigest()
     return f"{ts}:{sig}"
 
 
-def verify_auth_token(approval_id, token):
+def verify_auth_token(approval_id, token, command_hash):
     try:
         ts, sig = token.split(":", 1)
         if abs(time.time() - int(ts)) > 60:
             return False
         expected = hmac.new(
-            HMAC_SECRET.encode(), f"{approval_id}:{ts}".encode(), hashlib.sha256
+            HMAC_SECRET.encode(), f"{approval_id}:{command_hash}:{ts}".encode(), hashlib.sha256
         ).hexdigest()
         return hmac.compare_digest(sig, expected)
     except Exception:
@@ -237,6 +259,8 @@ def create_approval():
     data = flask_request.json
     if not data or "command" not in data:
         return jsonify({"error": "Missing command"}), 400
+    if not data.get("target_host"):
+        return jsonify({"error": "Missing target_host"}), 400
 
     approval_id = str(uuid.uuid4())
     conn = get_db()
@@ -472,10 +496,16 @@ def auth_verify():
         "UPDATE webauthn_credentials SET sign_count=? WHERE id=?",
         (verification.new_sign_count, cred_row["id"]),
     )
+    approval = conn.execute(
+        "SELECT command FROM approvals WHERE id=?", (approval_id,)
+    ).fetchone()
     conn.commit()
     conn.close()
 
-    token = make_auth_token(approval_id)
+    if not approval:
+        return jsonify({"error": "Approval not found"}), 404
+
+    token = make_auth_token(approval_id, cmd_hash(approval["command"]))
     return jsonify({"verified": True, "token": token})
 
 
@@ -489,21 +519,10 @@ def decide_approval(approval_id):
     if decision not in ("approved", "denied"):
         return jsonify({"error": "Invalid decision"}), 400
 
-    if decision == "approved":
-        token = data.get("token")
-        if not token or not verify_auth_token(approval_id, token):
-            return jsonify({"error": "Invalid or expired auth token"}), 403
-    elif decision == "denied":
-        deny_token = data.get("deny_token")
-        if deny_token and verify_deny_token(approval_id, deny_token):
-            pass
-        else:
-            err = require_api_key()
-            if err:
-                return err
-
     conn = get_db()
-    row = conn.execute("SELECT status FROM approvals WHERE id=?", (approval_id,)).fetchone()
+    row = conn.execute(
+        "SELECT command, target_host, status FROM approvals WHERE id=?", (approval_id,)
+    ).fetchone()
     if not row:
         conn.close()
         return jsonify({"error": "Not found"}), 404
@@ -512,23 +531,38 @@ def decide_approval(approval_id):
         return jsonify({"error": f"Already {row['status']}"}), 400
 
     if decision == "approved":
-        approval = conn.execute(
-            "SELECT command, target_host FROM approvals WHERE id=?", (approval_id,)
-        ).fetchone()
+        token = data.get("token")
+        if not token or not verify_auth_token(approval_id, token, cmd_hash(row["command"])):
+            conn.close()
+            return jsonify({"error": "Invalid or expired auth token"}), 403
+    else:  # denied
+        deny_token = data.get("deny_token")
+        if not (deny_token and verify_deny_token(approval_id, deny_token)):
+            err = require_api_key()
+            if err:
+                conn.close()
+                return err
+
+    if decision == "approved":
         directive, signature = sign_directive(
-            approval_id, approval["target_host"], approval["command"]
+            approval_id, row["target_host"], row["command"]
         )
-        conn.execute(
-            "UPDATE approvals SET status='approved', decided_at=?, directive=?, signature=? WHERE id=?",
+        cur = conn.execute(
+            "UPDATE approvals SET status='approved', decided_at=?, directive=?, signature=? WHERE id=? AND status='pending'",
             (now_iso(), json.dumps(directive), signature, approval_id),
         )
     else:
-        conn.execute(
-            "UPDATE approvals SET status=?, decided_at=? WHERE id=?",
+        cur = conn.execute(
+            "UPDATE approvals SET status=?, decided_at=? WHERE id=? AND status='pending'",
             (decision, now_iso(), approval_id),
         )
     conn.commit()
+    changed = cur.rowcount
     conn.close()
+    # Conditional update closes the check-then-act race: if a concurrent
+    # decision already landed, no row changed and we reject.
+    if changed != 1:
+        return jsonify({"error": "Already decided"}), 409
 
     return jsonify({"status": decision})
 
@@ -565,8 +599,9 @@ def executor_result():
 @app.route("/")
 def dashboard():
     conn = get_db()
+    # Only the columns the index renders — keep command output off the list view.
     approvals = conn.execute(
-        "SELECT * FROM approvals ORDER BY created_at DESC LIMIT 20"
+        "SELECT id, command, status, created_at FROM approvals ORDER BY created_at DESC LIMIT 20"
     ).fetchall()
     conn.close()
     items = [dict(r) for r in approvals]

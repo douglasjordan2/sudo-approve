@@ -79,6 +79,13 @@ These are the load-bearing guarantees, verified in the source:
 - **Approval approves the entire shell line.** The executor runs the command via
   a shell (it's a sudo wrapper, by design). Read the whole command on your phone
   before approving — `a; b` is two commands in one approval.
+- **Any tailnet peer can subscribe to push notifications.** `/api/push/subscribe`
+  (like `/register`) is unauthenticated within the tailnet, and subscribed
+  devices receive each pending command's text and reason (never output, and
+  never the ability to approve). Notification payloads transit Apple/Google
+  push relays encrypted end-to-end (RFC 8291, `aes128gcm`) — the relays can't
+  read them. Same posture as the dashboard: the tailnet is the trust boundary;
+  use Tailscale ACLs if yours is shared.
 
 ## Hardening checklist
 
@@ -86,7 +93,7 @@ These are the load-bearing guarantees, verified in the source:
 - [ ] `SUDO_API_KEY` and `SUDO_APPROVE_SECRET` set to fresh 32-byte random values
 - [ ] Hub runs as a non-root user (systemd *user* service)
 - [ ] Executor `listen_host = 127.0.0.1` (default — leave it)
-- [ ] `keys/hub-ed25519` private key is mode `600`, hub-only, never committed
+- [ ] `keys/` private keys (`hub-ed25519`, `vapid-private.pem`) are mode `600`, hub-only, never committed
 - [ ] `config.toml` (`600`) and `local-token` (`600`) permissions intact
 - [ ] Restrict hub access further with Tailscale ACLs if your tailnet is shared
 

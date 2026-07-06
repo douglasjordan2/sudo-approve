@@ -3,3 +3,5 @@ python-dotenv>=1.0
 webauthn>=2.2
 cbor2>=5.6
 requests>=2.31
+pywebpush>=2.0
+segno>=1.6

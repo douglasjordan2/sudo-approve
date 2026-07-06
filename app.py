@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import hmac
 import json
@@ -26,14 +27,20 @@ from webauthn.helpers.structs import (
     ResidentKeyRequirement,
     UserVerificationRequirement,
 )
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+try:
+    from pywebpush import webpush, WebPushException
+except ImportError:
+    webpush = None
 
 load_dotenv()
 
 app = Flask(__name__)
 
 DB_PATH = os.environ.get("SUDO_APPROVE_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "sudo-approve.db"))
-NOTIFY_URL = os.environ.get("NOTIFY_URL", "http://127.0.0.1:3002/api/notify")
+NOTIFY_URL = os.environ.get("NOTIFY_URL", "")
 BASE_URL = os.environ.get("BASE_URL", "").rstrip("/")
 RP_ID = os.environ.get("WEBAUTHN_RP_ID", "localhost")
 RP_NAME = "Sudo Approve"
@@ -72,6 +79,28 @@ def load_signing_key():
 
 
 HUB_SIGNING_KEY = load_signing_key()
+
+# Built-in web push: enabled iff a VAPID private key exists (the setup wizard
+# generates one). NOTIFY_URL remains as an escape hatch for external gateways.
+VAPID_PRIVATE_KEY_PATH = os.environ.get(
+    "VAPID_PRIVATE_KEY_PATH",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "keys", "vapid-private.pem"),
+)
+VAPID_SUBJECT = os.environ.get("VAPID_SUBJECT", "mailto:admin@example.com")
+
+
+def load_vapid_public_key():
+    if webpush is None or not os.path.exists(VAPID_PRIVATE_KEY_PATH):
+        return None
+    with open(VAPID_PRIVATE_KEY_PATH, "rb") as f:
+        key = serialization.load_pem_private_key(f.read(), password=None)
+    raw = key.public_key().public_bytes(
+        serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint
+    )
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+VAPID_PUBLIC_KEY = load_vapid_public_key()
 
 
 def canonical(directive):
@@ -140,6 +169,11 @@ def init_db():
             type TEXT NOT NULL,
             created_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS push_subscriptions (
+            endpoint TEXT PRIMARY KEY,
+            subscription TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
     """)
     # migrate older DBs that predate the multi-machine columns
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(approvals)").fetchall()}
@@ -204,20 +238,52 @@ def verify_deny_token(approval_id, token):
 
 def send_push(approval_id, command, reason, target_host=None):
     host = f"[{target_host}] " if target_host else ""
-    try:
-        requests.post(NOTIFY_URL, json={
-            "title": f"{host}Sudo Approval Required",
-            "body": f"{command}\n{reason or ''}".strip(),
-            "url": f"{BASE_URL}/approve/{approval_id}",
-            "tag": f"sudo-{approval_id}",
-            "source": "sudo-approve",
-            "requireInteraction": True,
-            "actions": [
-                {"action": "approve", "title": "Review"}
-            ],
-        }, timeout=5)
-    except Exception:
-        pass
+    payload = {
+        "title": f"{host}Sudo Approval Required",
+        "body": f"{command}\n{reason or ''}".strip(),
+        "url": f"{BASE_URL}/approve/{approval_id}",
+        "tag": f"sudo-{approval_id}",
+        "source": "sudo-approve",
+        "requireInteraction": True,
+        "actions": [
+            {"action": "approve", "title": "Review"}
+        ],
+    }
+    send_webpush(payload)
+    if NOTIFY_URL:
+        try:
+            requests.post(NOTIFY_URL, json=payload, timeout=5)
+        except Exception:
+            pass
+
+
+def send_webpush(payload):
+    if not VAPID_PUBLIC_KEY:
+        return
+    conn = get_db()
+    subs = conn.execute("SELECT endpoint, subscription FROM push_subscriptions").fetchall()
+    conn.close()
+    dead = []
+    for row in subs:
+        try:
+            webpush(
+                subscription_info=json.loads(row["subscription"]),
+                data=json.dumps(payload),
+                vapid_private_key=VAPID_PRIVATE_KEY_PATH,
+                vapid_claims={"sub": VAPID_SUBJECT},
+            )
+        except WebPushException as e:
+            if e.response is not None and e.response.status_code in (404, 410):
+                dead.append(row["endpoint"])
+        except Exception:
+            pass
+    if dead:
+        conn = get_db()
+        conn.executemany(
+            "DELETE FROM push_subscriptions WHERE endpoint=?", [(d,) for d in dead]
+        )
+        conn.commit()
+        conn.close()
 
 
 # NOTE: the hub deliberately has no command-execution path. Approved commands
@@ -308,7 +374,95 @@ def get_approval(approval_id):
 
 @app.route("/api/health", methods=["GET"])
 def health():
-    return jsonify({"status": "ok", "service": "sudo-approve"})
+    return jsonify({"status": "ok", "service": "sudo-approve", "webpush": bool(VAPID_PUBLIC_KEY)})
+
+
+@app.route("/api/push/vapid-public-key", methods=["GET"])
+def vapid_public_key():
+    if not VAPID_PUBLIC_KEY:
+        return jsonify({"error": "Web push not configured"}), 404
+    return jsonify({"key": VAPID_PUBLIC_KEY})
+
+
+@app.route("/api/push/subscribe", methods=["POST"])
+def push_subscribe():
+    sub = flask_request.json
+    if not sub or "endpoint" not in sub or "keys" not in sub:
+        return jsonify({"error": "Invalid subscription"}), 400
+    conn = get_db()
+    conn.execute(
+        "INSERT INTO push_subscriptions (endpoint, subscription, created_at) VALUES (?, ?, ?) "
+        "ON CONFLICT(endpoint) DO UPDATE SET subscription=excluded.subscription",
+        (sub["endpoint"], json.dumps(sub), now_iso()),
+    )
+    conn.commit()
+    conn.close()
+    return jsonify({"subscribed": True})
+
+
+@app.route("/api/push/test", methods=["POST"])
+def push_test():
+    if not VAPID_PUBLIC_KEY:
+        return jsonify({"error": "Web push not configured"}), 404
+    send_webpush({
+        "title": "Sudo Approve test",
+        "body": "Push notifications are working.",
+        "url": f"{BASE_URL}/",
+        "tag": "sudo-test",
+    })
+    return jsonify({"sent": True})
+
+
+SW_JS = """\
+self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
+self.addEventListener('push', (e) => {
+  let d = {};
+  try { d = e.data.json(); } catch (err) {}
+  e.waitUntil(self.registration.showNotification(d.title || 'Sudo Approve', {
+    body: d.body || '',
+    tag: d.tag,
+    requireInteraction: !!d.requireInteraction,
+    icon: '/icon.svg',
+    data: { url: d.url },
+  }));
+});
+self.addEventListener('notificationclick', (e) => {
+  e.notification.close();
+  const url = (e.notification.data && e.notification.data.url) || '/';
+  e.waitUntil(self.clients.openWindow(url));
+});
+"""
+
+ICON_SVG = """\
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <rect width="100" height="100" rx="22" fill="#0c0c0c"/>
+  <text x="50" y="66" font-size="48" text-anchor="middle">&#128274;</text>
+</svg>
+"""
+
+
+@app.route("/sw.js")
+def service_worker():
+    return app.response_class(SW_JS, mimetype="application/javascript")
+
+
+@app.route("/icon.svg")
+def icon_svg():
+    return app.response_class(ICON_SVG, mimetype="image/svg+xml")
+
+
+@app.route("/manifest.json")
+def manifest():
+    return jsonify({
+        "name": "Sudo Approve",
+        "short_name": "Sudo",
+        "start_url": "/",
+        "display": "standalone",
+        "background_color": "#0c0c0c",
+        "theme_color": "#0c0c0c",
+        "icons": [{"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml"}],
+    })
 
 
 @app.route("/api/webauthn/register/options", methods=["GET"])
@@ -610,7 +764,7 @@ def dashboard():
 
 @app.route("/register")
 def register_page():
-    return render_template("register.html")
+    return render_template("register.html", push_enabled=bool(VAPID_PUBLIC_KEY))
 
 
 @app.route("/approve/<approval_id>")

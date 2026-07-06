@@ -77,10 +77,11 @@ See [DESIGN.md](DESIGN.md) for the full rationale.
 ## Requirements
 
 - **Tailscale** on the hub, each executor machine, and your phone.
-- A **push-notification backend** the hub can POST to (see below) — this is the
-  one piece you must supply yourself.
 - Python 3.11+ (the executor uses `tomllib`). The hub needs the packages in
   `requirements.txt`; the executor needs only `cryptography`.
+
+Push notifications are built in (Web Push straight from the hub to your
+phone) — no external notification service required.
 
 ## Setup
 
@@ -91,9 +92,15 @@ git clone https://github.com/douglasjordan2/sudo-approve.git
 cd sudo-approve
 python3 -m venv venv && ./venv/bin/pip install -r requirements.txt
 
-cp .env.example .env            # then edit — see "Configuration" below
-python3 scripts/gen-hub-key.py  # writes keys/hub-ed25519[.pub]
+./venv/bin/python scripts/setup-hub.py
+```
 
+The wizard detects your tailnet hostname, writes `.env` with fresh secrets,
+generates the Ed25519 signing keypair and the VAPID web-push keypair, prints a
+ready-to-paste config block for your executor machines, and shows a **QR code**
+for the phone setup page. Then:
+
+```bash
 # run it (see sudo-approve.service.example for a systemd user unit)
 ./venv/bin/python app.py        # binds 127.0.0.1:8080
 
@@ -101,29 +108,29 @@ python3 scripts/gen-hub-key.py  # writes keys/hub-ed25519[.pub]
 sudo tailscale serve --bg 8080
 ```
 
-Then register your phone's passkey once: open
-`https://<hub>.<tailnet>.ts.net/register` on the phone and follow the prompt.
+Prefer to do it by hand? Every step the wizard automates is manual-friendly:
+`cp .env.example .env` and edit (see "Configuration" below), then
+`python3 scripts/gen-hub-key.py`.
 
-### 2. Push backend
+### 2. Phone
 
-The hub POSTs a JSON payload to `NOTIFY_URL` whenever an approval is needed:
+Scan the wizard's QR code (or open `https://<hub>.<tailnet>.ts.net/register`
+on the phone) and follow the two steps on the page:
 
-```json
-{
-  "title": "[box1] Sudo Approval Required",
-  "body": "apt update\nmonthly patching",
-  "url": "https://<hub>.<tailnet>.ts.net/approve/<approval_id>",
-  "tag": "sudo-<approval_id>",
-  "source": "sudo-approve",
-  "requireInteraction": true,
-  "actions": [{"action": "approve", "title": "Review"}]
-}
-```
+1. **Register Passkey** — Face ID / Touch ID for approvals.
+2. **Enable Notifications** — subscribes this device to the hub's built-in
+   Web Push, then send yourself a test notification.
 
-Point `NOTIFY_URL` at any service that turns that into a phone notification — a
-web-push gateway, [ntfy](https://ntfy.sh/), Pushover, etc. The notification just
-needs to open `url` (the approve page) on tap. This is intentionally not bundled
-because everyone's push setup differs.
+> **iPhone/iPad:** iOS only delivers web push to installed web apps. Tap
+> Share → **Add to Home Screen** first, then open Sudo Approve from the home
+> screen and enable notifications there. Your phone needs Tailscale connected
+> to receive the approve page (the pushes themselves arrive via Apple/Google
+> push relays regardless).
+
+Already have your own notification pipeline? Set `NOTIFY_URL` and the hub will
+*also* POST each notification's JSON (`{title, body, url, tag, ...}`) to it —
+note that ntfy/Pushover expect different field names, so you'll need a small
+adapter in between.
 
 ### 3. Executor (each machine that needs root, runs as root)
 
@@ -156,7 +163,13 @@ Hub — `.env` (see `.env.example` for the annotated list):
 | `SUDO_API_KEY` | **Required.** Bearer auth for executor↔hub; the hub refuses to start without it |
 | `SUDO_APPROVE_SECRET` | **Required.** HMAC secret for short-lived approve/deny tokens |
 | `HUB_SIGNING_KEY_PATH` | Path to the Ed25519 private key (default `keys/hub-ed25519`) |
-| `NOTIFY_URL` | Your push backend endpoint |
+| `VAPID_PRIVATE_KEY_PATH` | VAPID key for built-in web push (default `keys/vapid-private.pem`; push disabled if absent) |
+| `VAPID_SUBJECT` | Contact claim sent to push services (`mailto:` or `https:`) |
+| `NOTIFY_URL` | Optional: also forward notifications to an external gateway |
+
+The executor↔hub bearer token (`EXEC_TOKEN`) must equal the hub's
+`SUDO_API_KEY` — the wizard prints the executor block with it already filled
+in.
 
 Executor — `executor-params.env` (consumed by `deploy-executor.sh`): `HOST`,
 `REAL_USER`, `HUB_URL`, `EXEC_TOKEN`, `HUB_PUBKEY`, `LOCAL_TOKEN`. See

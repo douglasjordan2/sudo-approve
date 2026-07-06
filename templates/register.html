@@ -4,7 +4,11 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
     <meta name="theme-color" content="#0c0c0c">
-    <title>Register Passkey</title>
+    <link rel="manifest" href="/manifest.json">
+    <link rel="apple-touch-icon" href="/icon.svg">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <title>Set Up Sudo Approve</title>
     <style>
         * { box-sizing: border-box; margin: 0; padding: 0; }
         :root {
@@ -67,15 +71,57 @@
         }
         .status-ok { color: var(--success); }
         .status-err { color: var(--error); }
+        .step {
+            background: var(--bg-card);
+            border: 1px solid var(--border);
+            border-radius: 16px;
+            padding: 1.5rem;
+            margin-bottom: 1.25rem;
+            text-align: left;
+        }
+        .step h2 { font-size: 1.05rem; margin-bottom: 0.35rem; }
+        .step p { color: var(--text-secondary); font-size: 0.85rem; margin-bottom: 1rem; }
+        .btn-secondary {
+            background: var(--bg-elevated);
+            color: var(--text-primary);
+            border: 1px solid var(--border);
+        }
+        .btn-secondary:hover:not(:disabled) { background: var(--bg-card); }
+        .hint {
+            margin-top: 0.75rem;
+            color: var(--text-muted);
+            font-size: 0.78rem;
+            line-height: 1.4;
+        }
     </style>
 </head>
 <body>
     <div class="container">
-        <div class="icon">🔑</div>
-        <h1>Register Passkey</h1>
-        <p class="subtitle">Set up Face ID / Touch ID for sudo approvals</p>
-        <button class="btn" id="registerBtn" onclick="doRegister()">Register Passkey</button>
-        <div id="status"></div>
+        <div class="icon">🔐</div>
+        <h1>Set Up Sudo Approve</h1>
+        <p class="subtitle">Register your passkey, then enable notifications</p>
+
+        <div class="step">
+            <h2>1 · Passkey</h2>
+            <p>Face ID / Touch ID confirms every sudo approval.</p>
+            <button class="btn" id="registerBtn" onclick="doRegister()">Register Passkey</button>
+            <div id="status"></div>
+        </div>
+
+        {% if push_enabled %}
+        <div class="step">
+            <h2>2 · Notifications</h2>
+            <p>Get a push on this device when a command wants root.</p>
+            <button class="btn" id="pushBtn" onclick="enablePush()">Enable Notifications</button>
+            <button class="btn btn-secondary" id="testBtn" onclick="testPush()" style="margin-top:0.6rem" hidden>Send Test Notification</button>
+            <div id="pushStatus"></div>
+            <div class="hint" id="iosHint" hidden>
+                On iPhone/iPad, notifications only work from an installed app:
+                tap Share → <strong>Add to Home Screen</strong>, then open
+                Sudo Approve from the home screen and enable them there.
+            </div>
+        </div>
+        {% endif %}
     </div>
 
     <script src="https://unpkg.com/@simplewebauthn/browser@10.0.0/dist/bundle/index.umd.min.js"></script>
@@ -111,6 +157,89 @@
                 btn.disabled = false;
                 btn.textContent = 'Register Passkey';
             }
+        }
+
+        const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent);
+        const isStandalone = window.matchMedia('(display-mode: standalone)').matches
+            || window.navigator.standalone === true;
+
+        function urlBase64ToUint8Array(base64String) {
+            const padding = '='.repeat((4 - base64String.length % 4) % 4);
+            const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+            const raw = atob(base64);
+            return Uint8Array.from([...raw].map(c => c.charCodeAt(0)));
+        }
+
+        async function enablePush() {
+            const btn = document.getElementById('pushBtn');
+            const status = document.getElementById('pushStatus');
+            status.textContent = '';
+            status.className = '';
+
+            if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+                status.textContent = isIOS && !isStandalone
+                    ? 'Add to Home Screen first (see below)'
+                    : 'Push is not supported in this browser';
+                status.className = 'status-err';
+                document.getElementById('iosHint').hidden = !isIOS;
+                return;
+            }
+
+            btn.disabled = true;
+            btn.textContent = 'Enabling...';
+            try {
+                const reg = await navigator.serviceWorker.register('/sw.js');
+                await navigator.serviceWorker.ready;
+
+                const perm = await Notification.requestPermission();
+                if (perm !== 'granted') throw new Error('Notification permission denied');
+
+                const keyResp = await fetch('/api/push/vapid-public-key');
+                if (!keyResp.ok) throw new Error('Web push not configured on the hub');
+                const { key } = await keyResp.json();
+
+                let sub = await reg.pushManager.getSubscription();
+                if (!sub) {
+                    sub = await reg.pushManager.subscribe({
+                        userVisibleOnly: true,
+                        applicationServerKey: urlBase64ToUint8Array(key),
+                    });
+                }
+
+                const saveResp = await fetch('/api/push/subscribe', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(sub.toJSON()),
+                });
+                if (!saveResp.ok) throw new Error('Failed to save subscription');
+
+                status.textContent = 'Notifications enabled on this device!';
+                status.className = 'status-ok';
+                btn.textContent = 'Enabled';
+                document.getElementById('testBtn').hidden = false;
+            } catch (e) {
+                status.textContent = e.message || 'Failed to enable notifications';
+                status.className = 'status-err';
+                btn.disabled = false;
+                btn.textContent = 'Enable Notifications';
+                if (isIOS && !isStandalone) document.getElementById('iosHint').hidden = false;
+            }
+        }
+
+        async function testPush() {
+            const status = document.getElementById('pushStatus');
+            try {
+                await fetch('/api/push/test', { method: 'POST' });
+                status.textContent = 'Test sent — you should see a notification.';
+                status.className = 'status-ok';
+            } catch (e) {
+                status.textContent = 'Test failed: ' + (e.message || e);
+                status.className = 'status-err';
+            }
+        }
+
+        if (isIOS && !isStandalone && document.getElementById('iosHint')) {
+            document.getElementById('iosHint').hidden = false;
         }
     </script>
 </body>

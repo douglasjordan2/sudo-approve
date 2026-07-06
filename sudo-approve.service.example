@@ -1,15 +1,30 @@
+# Hub service. The hub executes NOTHING and must NOT run as root.
+# Recommended: run it as a systemd *user* service so it never touches root.
+#
+#   mkdir -p ~/.config/systemd/user
+#   cp sudo-approve.service.example ~/.config/systemd/user/sudo-approve.service
+#   # edit WorkingDirectory below
+#   loginctl enable-linger "$USER"        # keep it running without an active login
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now sudo-approve.service
+#
+# Then expose it to your tailnet over HTTPS (NOT Funnel — tailnet only):
+#   sudo tailscale serve --bg 8080
+#
+# The executor service is generated automatically by deploy-executor.sh and is
+# the only component that runs as root.
+
 [Unit]
-Description=Sudo Approval Daemon
-After=network.target
+Description=sudo-approve hub (non-root; passkey verify + push + Ed25519 signing)
+After=network-online.target
 
 [Service]
 Type=simple
-User=root
-WorkingDirectory=/path/to/sudo-approve
-ExecStart=/path/to/sudo-approve/venv/bin/python app.py
+WorkingDirectory=%h/sudo-approve
+ExecStart=%h/sudo-approve/venv/bin/python app.py
 Restart=always
 RestartSec=5
 Environment=PYTHONUNBUFFERED=1
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target

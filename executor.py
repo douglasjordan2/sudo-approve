@@ -9,6 +9,8 @@ matches exactly (command + this host + single-use nonce + not expired).
 No tailnet/public inbound surface: the executor only makes *outbound* calls to
 the hub over Tailscale and accepts local requests on loopback.
 """
+import fcntl
+import hmac
 import json
 import os
 import subprocess
@@ -49,16 +51,17 @@ def canonical(directive: dict) -> bytes:
 
 
 def nonce_seen(nonce: str) -> bool:
+    # Check-and-record under an exclusive file lock so two concurrent requests
+    # carrying the same directive cannot both pass the replay check.
     path = CFG["nonce_store"]
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    try:
-        with open(path) as f:
-            if nonce in f.read().split():
-                return True
-    except FileNotFoundError:
-        pass
-    with open(path, "a") as f:
+    with open(path, "a+") as f:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        f.seek(0)
+        if nonce in f.read().split():
+            return True
         f.write(nonce + "\n")
+        f.flush()
     return False
 
 
@@ -164,7 +167,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path.rstrip("/") != "/run":
             return self._send(404, {"error": "not found"})
-        if self.headers.get("X-Local-Token") != CFG["local_token"]:
+        if not hmac.compare_digest(self.headers.get("X-Local-Token") or "", CFG["local_token"]):
             return self._send(401, {"error": "bad local token"})
         try:
             length = int(self.headers.get("Content-Length", 0))

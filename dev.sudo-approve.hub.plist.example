@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Hub LaunchAgent for macOS. The hub executes NOTHING and must NOT run as root,
+  so this is a per-user agent, not a LaunchDaemon.
+
+    sed "s|__REPO__|$HOME/sudo-approve|g; s|__HOME__|$HOME|g" \
+      dev.sudo-approve.hub.plist.example > ~/Library/LaunchAgents/dev.sudo-approve.hub.plist
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.sudo-approve.hub.plist
+
+  Then expose it to your tailnet over HTTPS (NOT Funnel):
+    /Applications/Tailscale.app/Contents/MacOS/Tailscale serve --bg 8080
+
+  A LaunchAgent only runs while that user is logged in.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.sudo-approve.hub</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__REPO__/venv/bin/python</string>
+    <string>app.py</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>__REPO__</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/sudo-approve-hub.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/sudo-approve-hub.log</string>
+</dict>
+</plist>

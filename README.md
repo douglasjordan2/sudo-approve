@@ -108,6 +108,18 @@ for the phone setup page. Then:
 sudo tailscale serve --bg 8080
 ```
 
+**macOS:** the Tailscale app does not put `tailscale` on your `PATH`; the
+wizard looks for it in `/Applications/Tailscale.app` as well, and `serve` there
+needs no `sudo`:
+
+```bash
+/Applications/Tailscale.app/Contents/MacOS/Tailscale serve --bg 8080
+```
+
+To keep the hub running, use `dev.sudo-approve.hub.plist.example` (a per-user
+LaunchAgent) in place of the systemd user unit. The first HTTPS request can
+take a few seconds while Tailscale provisions the certificate.
+
 Prefer to do it by hand? Every step the wizard automates is manual-friendly:
 `cp .env.example .env` and edit (see "Configuration" below), then
 `python3 scripts/gen-hub-key.py`.
@@ -145,6 +157,28 @@ sudo bash deploy-executor.sh
 `/etc/sudo-executor/config.toml` (mode 600), installs and starts the
 `sudo-executor.service` systemd unit (root, loopback-only), and drops the
 `sudo-request` client + local token into the calling user's home.
+
+**macOS:** use the launchd port instead:
+
+```bash
+sudo bash deploy-executor-macos.sh
+```
+
+It installs the same files, runs the executor as the LaunchDaemon
+`dev.sudo-approve.executor` (root, loopback-only, log at
+`/var/log/sudo-executor.log`), and builds a root-owned venv at
+`/opt/sudo-executor/venv` for `cryptography`. The venv is built from
+`/usr/bin/python3` by default and the script refuses an interpreter that root
+does not own: a Homebrew Python belongs to your user, so anything running as
+you could replace it and get root without an approval. On a Python older than
+3.11 it installs `tomli` and a one-line `tomllib` shim beside `executor.py`.
+Set `PYTHON_BIN` to use another root-owned interpreter. Make sure
+`~/.local/bin` is on your `PATH` for `sudo-request`.
+
+Running the hub and an executor on the same machine under the same user works,
+but the hub's signing key is then readable by any process running as that
+user, so the passkey no longer protects against malicious local code. Put the
+hub on another machine or under a separate user if that matters to you.
 
 ### 4. Use it
 

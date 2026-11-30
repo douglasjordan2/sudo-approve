@@ -33,17 +33,25 @@ def say(msg):
     print(msg)
 
 
+TAILSCALE_BINS = (
+    "tailscale",
+    "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+)
+
+
 def detect_tailnet_host():
-    try:
-        out = subprocess.run(
-            ["tailscale", "status", "--json"],
-            capture_output=True, text=True, timeout=5,
-        )
-        if out.returncode == 0:
-            dns = json.loads(out.stdout).get("Self", {}).get("DNSName", "")
-            return dns.rstrip(".")
-    except Exception:
-        pass
+    for binary in TAILSCALE_BINS:
+        try:
+            out = subprocess.run(
+                [binary, "status", "--json"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if out.returncode == 0:
+                dns = json.loads(out.stdout).get("Self", {}).get("DNSName", "")
+                if dns:
+                    return dns.rstrip(".")
+        except Exception:
+            pass
     return ""
 
 
